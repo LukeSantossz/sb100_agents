@@ -43,4 +43,16 @@ describe("page styles", () => {
     expect(styles).toMatch(/--sb-bg:\s*var\(--sb-paper\);/);
     expect(styles).not.toContain("prefers-color-scheme: dark");
   });
+
+  it("the_composer_shares_the_column", () => {
+    const css = code(styles);
+    expect(css).toMatch(/--column:\s*45rem;/);
+    const shared = /\.conversation,\s*\.empty,\s*\.composer\s*\{([^}]*)\}/.exec(css);
+    expect(shared).not.toBeNull();
+    expect(shared![1]).toMatch(/max-width:\s*var\(--column\)/);
+    const field = /\.composer textarea\s*\{([^}]*)\}/.exec(css);
+    expect(field).not.toBeNull();
+    // 16 px or more, so a phone does not zoom in when the field takes focus.
+    expect(field![1]).toMatch(/font-size:\s*1rem/);
+  });
 });

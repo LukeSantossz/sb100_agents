@@ -16,9 +16,9 @@ describe("score bands", () => {
     expect(classifyScore(1, threshold)).toBe("high");
 
     expect(BAND_LABELS).toEqual({
-      low: "Risco baixo",
-      moderate: "Risco moderado",
-      high: "Risco alto",
+      low: "baixo",
+      moderate: "moderado",
+      high: "alto",
     });
   });
 
