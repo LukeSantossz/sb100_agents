@@ -1,15 +1,26 @@
-import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-import logo from "../../docs/brand/smartb100-logo.svg";
+import mark from "../../docs/brand/smartb100-mark.svg";
 import AgentHead from "./AgentHead";
 import {
   ApiError,
   type Expertise,
+  PASSWORD_MAX,
+  PASSWORD_MIN,
   type PageConfig,
+  USERNAME_PATTERN,
   askQuestion,
   fetchConfig,
+  register,
   signIn,
 } from "./api";
 import { BAND_LABELS, classifyScore, formatScore } from "./score";
@@ -30,6 +41,15 @@ interface Pending {
 
 interface Failure extends Pending {
   message: string;
+  /** A rejected question is edited, not resent; a cancelled one has no cause to show. */
+  kind: "failed" | "rejected" | "cancelled";
+}
+
+type Mode = "sign-in" | "sign-up";
+
+interface FieldErrors {
+  username?: string;
+  password?: string;
 }
 
 // How close to the bottom, in pixels, still counts as reading the newest message.
@@ -41,10 +61,18 @@ const EXPERTISE: [Expertise, string][] = [
   ["expert", "Especialista"],
 ];
 
+const EXAMPLES = [
+  "Como calcular a dose de calcário?",
+  "Quanto de fósforo usar no milho?",
+  "O que é saturação por bases?",
+];
+
 const DEFAULT_NAME = "Produtor";
 const DEFAULT_EXPERTISE: Expertise = "intermediate";
 
 const REMARK_PLUGINS = [remarkGfm];
+
+const FAILED_LEAD = "Não foi possível responder agora.";
 
 function userMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : "Algo deu errado. Tente de novo.";
@@ -66,6 +94,36 @@ function hasClipboard(): boolean {
   return typeof navigator !== "undefined" && navigator.clipboard !== undefined;
 }
 
+/** The API's own rules for a new account, so a request that would fail is never sent. */
+function checkAccount(username: string, password: string): FieldErrors {
+  const errors: FieldErrors = {};
+  if (!USERNAME_PATTERN.test(username)) {
+    errors.username = "Use de 1 a 50 letras, números, - ou _, sem espaços.";
+  }
+  if (password.length < PASSWORD_MIN || password.length > PASSWORD_MAX) {
+    errors.password = `A senha precisa de ${PASSWORD_MIN} a ${PASSWORD_MAX} caracteres.`;
+  }
+  return errors;
+}
+
+/** "8 s", then "1 min 12 s" from one minute on. */
+function formatElapsed(seconds: number): string {
+  if (seconds < 60) return `${seconds} s`;
+  return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
+/** The mark beside the name set in the page font, so the name reads as text. */
+function Brand() {
+  return (
+    <p className="brand">
+      <img src={mark} alt="" width="28" height="28" />
+      <span className="wordmark">
+        Smart<b>B100</b>
+      </span>
+    </p>
+  );
+}
+
 /** The browser's clock at send or arrival; the API returns no timestamp. */
 function Time({ at }: { at: Date }) {
   return (
@@ -79,7 +137,7 @@ function Score({ score, threshold }: { score: number; threshold: number }) {
   const band = classifyScore(score, threshold);
   return (
     <p className={`score score-${band}`}>
-      Pontuação de alucinação {formatScore(score)}: <strong>{BAND_LABELS[band]}</strong>
+      Risco de erro: <strong>{BAND_LABELS[band]}</strong> (pontuação {formatScore(score)})
     </p>
   );
 }
@@ -93,9 +151,33 @@ function Question({ text, at }: { text: string; at: Date }) {
   );
 }
 
+/**
+ * The pending answer. Only the fixed text is a live region: the elapsed time changes
+ * every second and would otherwise interrupt a screen reader each time.
+ */
+function Waiting({ since, onCancel }: { since: Date; onCancel: () => void }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const seconds = Math.max(0, Math.floor((now - since.getTime()) / 1000));
+  return (
+    <div className="waiting">
+      <p role="status">Consultando o Boletim 100</p>
+      <time dateTime={`PT${seconds}S`}>{formatElapsed(seconds)}</time>
+      <button type="button" className="quiet" onClick={onCancel}>
+        Cancelar
+      </button>
+    </div>
+  );
+}
+
 const COPY_LABELS = { idle: "Copiar", copied: "Copiado", failed: "Falha ao copiar" };
 
-function CopyButton({ text, label }: { text: string; label?: string }) {
+function CopyButton({ text }: { text: string }) {
   const [status, setStatus] = useState<keyof typeof COPY_LABELS>("idle");
 
   useEffect(() => {
@@ -115,7 +197,7 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
   }
 
   return (
-    <button type="button" className="quiet" aria-label={label} onClick={() => void copy()}>
+    <button type="button" className="quiet" onClick={() => void copy()}>
       {COPY_LABELS[status]}
     </button>
   );
@@ -129,10 +211,12 @@ export default function App() {
   // script on the page can read it back from storage.
   const [token, setToken] = useState<string | null>(null);
   const [signedInAs, setSignedInAs] = useState("");
+  const [mode, setMode] = useState<Mode>("sign-in");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [signingIn, setSigningIn] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
 
   const [name, setName] = useState(DEFAULT_NAME);
   const [expertise, setExpertise] = useState<Expertise>(DEFAULT_EXPERTISE);
@@ -147,7 +231,9 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   const chat = useRef<HTMLElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
   const atBottom = useRef(true);
+  const cancel = useRef<AbortController | null>(null);
   const canCopy = hasClipboard();
 
   function loadConfig() {
@@ -171,6 +257,36 @@ export default function App() {
     if (pending !== null || atBottom.current) end.current?.scrollIntoView?.({ block: "end" });
   }, [turns, pending, chatError]);
 
+  // The field grows with its text; the stylesheet caps it at eight lines, then it
+  // scrolls. Browsers with field-sizing: content do this on their own.
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+  }, [question, token]);
+
+  function switchMode(next: Mode) {
+    setMode(next);
+    setPassword("");
+    setSignInError(null);
+    setFieldErrors({});
+  }
+
+  function enterChat(newToken: string) {
+    setToken(newToken);
+    // Another account must not see, or continue, the previous account's conversation.
+    if (signedInAs && username !== signedInAs) {
+      setSessionId(newSessionId());
+      setTurns([]);
+    }
+    setSignedInAs(username);
+    setPassword("");
+    setChatError(null);
+    setMenuOpen(false);
+    setMode("sign-in");
+  }
+
   async function handleSignIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!username || !password) {
@@ -180,16 +296,7 @@ export default function App() {
     setSigningIn(true);
     setSignInError(null);
     try {
-      setToken(await signIn(username, password));
-      // Another account must not see, or continue, the previous account's conversation.
-      if (signedInAs && username !== signedInAs) {
-        setSessionId(newSessionId());
-        setTurns([]);
-      }
-      setSignedInAs(username);
-      setPassword("");
-      setChatError(null);
-      setMenuOpen(false);
+      enterChat(await signIn(username, password));
     } catch (error) {
       setSignInError(userMessage(error));
     } finally {
@@ -197,14 +304,48 @@ export default function App() {
     }
   }
 
-  async function send() {
-    const text = question.trim();
+  async function handleSignUp(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const errors = checkAccount(username, password);
+    setFieldErrors(errors);
+    setSignInError(null);
+    if (errors.username || errors.password) return;
+    setSigningIn(true);
+    try {
+      await register(username, password);
+    } catch (error) {
+      setSignInError(userMessage(error));
+      setSigningIn(false);
+      return;
+    }
+    try {
+      enterChat(await signIn(username, password));
+    } catch (error) {
+      // The account exists now; only the sign-in failed, so offer that form.
+      setMode("sign-in");
+      setPassword("");
+      setSignInError(`Conta criada. ${userMessage(error)}`);
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function send(text: string) {
     if (!token || !config || pending || !text) return;
     const askedAt = new Date();
+    const controller = new AbortController();
+    cancel.current = controller;
     setPending({ question: text, askedAt });
     setChatError(null);
     try {
-      const reply = await askQuestion(token, sessionId, text, { name, expertise }, config.chat_timeout);
+      const reply = await askQuestion(
+        token,
+        sessionId,
+        text,
+        { name, expertise },
+        config.chat_timeout,
+        controller.signal,
+      );
       setTurns((previous) => [
         ...previous,
         {
@@ -219,29 +360,39 @@ export default function App() {
       // The field stays editable while waiting; keep a draft of the next question.
       setQuestion((current) => (current.trim() === text ? "" : current));
     } catch (error) {
-      // The failed question stays on screen above the error, even if the input was edited
-      // meanwhile; sending it again is the user's call. An expired token sends the user
-      // back to sign in, with the conversation kept in memory.
-      if (error instanceof ApiError && error.unauthorized) {
+      // The failed question stays on screen with one action. Sending it again is the
+      // user's call. An expired token sends the user back to sign in, with the
+      // conversation kept in memory.
+      if (error instanceof ApiError && error.kind === "unauthorized") {
         setToken(null);
         setSignInError(userMessage(error));
       } else {
-        setChatError({ question: text, askedAt, message: userMessage(error) });
+        const kind =
+          error instanceof ApiError && (error.kind === "rejected" || error.kind === "cancelled")
+            ? error.kind
+            : "failed";
+        setChatError({ question: text, askedAt, message: userMessage(error), kind });
       }
     } finally {
+      cancel.current = null;
       setPending(null);
     }
   }
 
+  function fillComposer(text: string) {
+    setQuestion(text);
+    field.current?.focus();
+  }
+
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void send();
+    void send(question.trim());
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void send();
+      void send(question.trim());
     }
   }
 
@@ -274,43 +425,88 @@ export default function App() {
   );
 
   if (token === null) {
+    const signingUp = mode === "sign-up";
+    const heading = signingUp ? "Criar conta" : "Entrar";
     return (
       <main className="sign-in">
-        <div className="sign-in-card stack">
-          <img className="logo" src={logo} alt="SmartB100" width="201" height="48" />
-          <p className="tagline">Respostas do Boletim 100 do IAC</p>
+        <div className="sign-in-inner stack">
+          <Brand />
           {configNotice}
-          <form onSubmit={handleSignIn} className="stack" aria-labelledby="sign-in-heading">
-            <h1 id="sign-in-heading">Entre na sua conta</h1>
-            <label>
-              Usuário
-              <input
-                value={username}
-                onChange={(event) => setUsername(event.target.value)}
-                autoComplete="username"
-              />
-            </label>
-            <label>
-              Senha
-              <input
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                autoComplete="current-password"
-              />
-            </label>
+          <form
+            onSubmit={signingUp ? handleSignUp : handleSignIn}
+            className="stack"
+            aria-labelledby="sign-in-heading"
+            noValidate
+          >
+            <div className="sign-in-head">
+              <h1 id="sign-in-heading">{heading}</h1>
+              <p className="lead">Respostas sobre calagem e adubação, do Boletim 100 do IAC.</p>
+            </div>
+            <div className="field">
+              <label>
+                Usuário
+                <input
+                  value={username}
+                  onChange={(event) => setUsername(event.target.value)}
+                  autoComplete="username"
+                  aria-invalid={fieldErrors.username ? true : undefined}
+                  aria-describedby={fieldErrors.username ? "username-error" : undefined}
+                />
+              </label>
+              {fieldErrors.username && (
+                <p id="username-error" className="field-error">
+                  {fieldErrors.username}
+                </p>
+              )}
+            </div>
+            <div className="field">
+              <label>
+                Senha
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  autoComplete={signingUp ? "new-password" : "current-password"}
+                  aria-invalid={fieldErrors.password ? true : undefined}
+                  aria-describedby={
+                    signingUp
+                      ? ["password-hint", fieldErrors.password && "password-error"]
+                          .filter(Boolean)
+                          .join(" ")
+                      : undefined
+                  }
+                />
+              </label>
+              {signingUp && (
+                <p id="password-hint" className="hint">
+                  Pelo menos 8 caracteres.
+                </p>
+              )}
+              {fieldErrors.password && (
+                <p id="password-error" className="field-error">
+                  {fieldErrors.password}
+                </p>
+              )}
+            </div>
             <button type="submit" disabled={signingIn}>
-              Entrar
+              {heading}
             </button>
             {signInError && (
               <p className="notice" role="alert">
                 {signInError}
               </p>
             )}
-            <p className="hint">
-              As contas são criadas com <code>POST /auth/register</code>; veja o README.
-            </p>
           </form>
+          <p className="switch">
+            {signingUp ? "Já tem conta? " : "Não tem conta? "}
+            <button
+              type="button"
+              className="link"
+              onClick={() => switchMode(signingUp ? "sign-in" : "sign-up")}
+            >
+              {signingUp ? "Entrar" : "Criar conta"}
+            </button>
+          </p>
         </div>
       </main>
     );
@@ -318,6 +514,7 @@ export default function App() {
 
   const canAsk = config !== null && pending === null;
   const empty = turns.length === 0 && pending === null && chatError === null;
+  const expertiseLabel = EXPERTISE.find(([value]) => value === expertise)?.[1];
 
   return (
     <div className="app">
@@ -331,48 +528,43 @@ export default function App() {
         >
           Menu
         </button>
-        <p className="tagline">Respostas do Boletim 100 do IAC</p>
+        <Brand />
       </header>
 
       <aside id="sidebar" className="sidebar" data-open={String(menuOpen)}>
-        <img className="logo" src={logo} alt="SmartB100" width="201" height="48" />
+        <Brand />
 
         <button type="button" className="new-chat" onClick={newSession} disabled={pending !== null}>
           Nova conversa
         </button>
 
-        <section aria-labelledby="profile-heading" className="stack">
-          <h2 id="profile-heading">Perfil</h2>
-          <label>
-            Nome
-            <input value={name} maxLength={255} onChange={(event) => setName(event.target.value)} />
-          </label>
-          <label>
-            Nível de conhecimento
-            <select
-              value={expertise}
-              onChange={(event) => setExpertise(event.target.value as Expertise)}
-            >
-              {EXPERTISE.map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </section>
-
-        <section aria-labelledby="session-heading" className="stack">
-          <h2 id="session-heading">Sessão</h2>
-          <div className="session-row">
-            <code className="session-id">{sessionId.slice(0, 8)}</code>
-            {/* The key resets the button: a new id was never copied. */}
-            {canCopy && <CopyButton key={sessionId} text={sessionId} label="Copiar id da sessão" />}
-          </div>
-        </section>
-
         <footer className="account">
-          <p role="status">Conectado como {signedInAs}.</p>
+          <details className="profile">
+            <summary>
+              <span className="profile-name">{name.trim() || DEFAULT_NAME}</span>
+              <span className="profile-level">{expertiseLabel}</span>
+            </summary>
+            <div className="stack profile-fields">
+              <label>
+                Nome
+                <input value={name} maxLength={255} onChange={(event) => setName(event.target.value)} />
+              </label>
+              <label>
+                Nível de conhecimento
+                <select
+                  value={expertise}
+                  onChange={(event) => setExpertise(event.target.value as Expertise)}
+                >
+                  {EXPERTISE.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="hint">Conta: {signedInAs}</p>
+            </div>
+          </details>
           <button type="button" className="quiet" onClick={signOut} disabled={pending !== null}>
             Sair
           </button>
@@ -385,12 +577,18 @@ export default function App() {
         <main className="chat" ref={chat} onScroll={trackScroll}>
           {empty ? (
             <div className="empty">
-              <AgentHead state="idle" />
-              <h1>Pergunte sobre calagem e adubação</h1>
-              <p>
-                As respostas vêm do Boletim 100 do IAC. Cada uma traz uma pontuação de
-                alucinação.
-              </p>
+              <AgentHead state={question.trim() ? "attentive" : "idle"} />
+              <h1>O que você quer saber?</h1>
+              <p>Respostas do Boletim 100 do IAC sobre calagem e adubação.</p>
+              <ul className="examples" aria-label="Exemplos de perguntas">
+                {EXAMPLES.map((example) => (
+                  <li key={example}>
+                    <button type="button" onClick={() => fillComposer(example)}>
+                      {example}
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </div>
           ) : (
             <ol className="conversation" aria-label="Conversa">
@@ -399,7 +597,7 @@ export default function App() {
                   <Question text={turn.question} at={turn.askedAt} />
                   <article className="answer">
                     <AgentHead state="done" />
-                    <div className="answer-card">
+                    <div className="answer-body">
                       <div className="markdown">
                         <Markdown remarkPlugins={REMARK_PLUGINS}>{turn.answer}</Markdown>
                       </div>
@@ -419,9 +617,7 @@ export default function App() {
                   <Question text={pending.question} at={pending.askedAt} />
                   <div className="answer">
                     <AgentHead state="processing" />
-                    <p className="answer-card waiting" role="status">
-                      Aguardando a resposta. Em uma máquina só com CPU, isso pode levar minutos.
-                    </p>
+                    <Waiting since={pending.askedAt} onCancel={() => cancel.current?.abort()} />
                   </div>
                 </li>
               )}
@@ -430,9 +626,28 @@ export default function App() {
                   <Question text={chatError.question} at={chatError.askedAt} />
                   <div className="answer">
                     <AgentHead state="error" />
-                    <p className="answer-card notice" role="alert">
-                      {chatError.message}
-                    </p>
+                    <div className="failure">
+                      {chatError.kind === "cancelled" ? (
+                        <p>{chatError.message}</p>
+                      ) : (
+                        <p role="alert">
+                          <strong>{FAILED_LEAD}</strong> {chatError.message}
+                        </p>
+                      )}
+                      {chatError.kind === "rejected" ? (
+                        <button type="button" onClick={() => fillComposer(chatError.question)}>
+                          Editar pergunta
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void send(chatError.question)}
+                          disabled={!canAsk}
+                        >
+                          Tentar de novo
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </li>
               )}
@@ -441,23 +656,26 @@ export default function App() {
           <div ref={end} />
         </main>
 
-        <form onSubmit={handleSubmit} className="composer">
-          <label htmlFor="question" className="visually-hidden">
-            Sua pergunta
-          </label>
-          <textarea
-            id="question"
-            rows={2}
-            maxLength={2000}
-            value={question}
-            placeholder="Pergunte sobre calagem e adubação"
-            onChange={(event) => setQuestion(event.target.value)}
-            onKeyDown={handleKeyDown}
-          />
-          <button type="submit" disabled={!canAsk || !question.trim()}>
-            Enviar
-          </button>
-        </form>
+        <div className="composer-bar">
+          <form onSubmit={handleSubmit} className="composer">
+            <label htmlFor="question" className="visually-hidden">
+              Sua pergunta
+            </label>
+            <textarea
+              id="question"
+              ref={field}
+              rows={1}
+              maxLength={2000}
+              value={question}
+              placeholder="Pergunte sobre calagem e adubação"
+              onChange={(event) => setQuestion(event.target.value)}
+              onKeyDown={handleKeyDown}
+            />
+            <button type="submit" disabled={!canAsk || !question.trim()}>
+              Enviar
+            </button>
+          </form>
+        </div>
       </div>
     </div>
   );

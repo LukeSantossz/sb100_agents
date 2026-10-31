@@ -1,10 +1,13 @@
 export type Band = "low" | "moderate" | "high";
 
-/** Shown next to every score, so the band never depends on colour alone. */
+/**
+ * Shown after "Risco de erro:" next to every score, so the band never depends on
+ * colour alone.
+ */
 export const BAND_LABELS: Record<Band, string> = {
-  low: "Risco baixo",
-  moderate: "Risco moderado",
-  high: "Risco alto",
+  low: "baixo",
+  moderate: "moderado",
+  high: "alto",
 };
 
 /** Two decimals with a decimal comma, as Brazilian readers write them. */

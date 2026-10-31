@@ -282,8 +282,8 @@ Without the `Authorization` header `/chat` returns `401`.
 | `answer` | string | The generated answer. |
 | `hallucination_score` | float | `0.0` grounded to `1.0` likely hallucinated. `0.5` is also what the gate returns when verification could not run. |
 
-The web page logs in and chats, but it cannot create an account. Register through the API
-or through `/docs` first.
+The web page can create an account, sign in and chat. The API's limits on
+`/auth/register` (3 accounts per hour from one address) apply to it as well.
 
 ## Project Structure
 
