@@ -14,6 +14,8 @@ Answers questions about agriculture from your own PDF manuals, adapts the wordin
 reader's expertise, and attaches a hallucination score to every answer. It runs on a local
 Ollama model, so the core pipeline needs no paid API key.
 
+Also available as a free agent skill on Agensi: [SmartB100 Local Agronomy](https://www.agensi.io/skills/smartb100-local-agronomy).
+
 ## What It Does
 
 You point it at a folder of agricultural PDFs. It splits them into semantically coherent
