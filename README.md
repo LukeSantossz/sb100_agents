@@ -16,6 +16,10 @@ Ollama model, so the core pipeline needs no paid API key.
 
 Also available as a free agent skill on Agensi: [SmartB100 Local Agronomy](https://www.agensi.io/skills/smartb100-local-agronomy).
 
+![SmartB100 web page: a question about liming, the answer retrieved from the indexed manual, and its hallucination score](docs/screenshots/web-chat.png)
+
+The web page running locally against the API, with the manual indexed in Qdrant and verification served by the local Ollama model.
+
 ## What It Does
 
 You point it at a folder of agricultural PDFs. It splits them into semantically coherent
